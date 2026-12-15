@@ -39,6 +39,17 @@ The API runs at http://localhost:5000. Configure `CLIENT_ORIGIN` to the exact fr
 - Do not use default/example secrets in production. Deploy behind HTTPS, set `NODE_ENV=production`, back up the database, and configure trusted payment-provider webhook signature verification before accepting online payments.
 
 ## Payment integration
+## Mobile-money integrations (sandbox-ready foundation)
+- MTN MoMo Collections: server-side OAuth token, Request to Pay, unique provider reference and server-to-server status enquiry.
+- Airtel Money Collections: server-side OAuth client-credentials token, collection request and status enquiry.
+- The frontend sends the phone number to MealFlow only; it never receives provider secrets. Mobile-money payments cannot be manually marked paid. MealFlow marks them paid only after a successful provider status enquiry, and activates the subscription only after the total paid amount reaches the plan price.
+- Install the database update before testing: run backend/database/migrations/002_mobile_money.sql in phpMyAdmin (select the MealFlow database). New installations can use the updated schema.sql.
+- Copy the new variables from .env.example into .env and enter sandbox credentials on the backend only. Never commit .env or paste API secrets into chat.
+- In MTN's portal, subscribe to Collections and create a sandbox API user/key. MTN callbacks are one-shot; MealFlow currently uses status enquiry initiated by the operator rather than trusting a browser or an unverified callback.
+- In Airtel's portal, create an application with Collection access and confirm the Rwanda UAT base URL, required callback/signature settings, and exact request fields against the account's official API reference. The Airtel developer reference is login-gated; do not enable production collection until those settings have been verified with Airtel.
+- Sandbox credentials and provider test accounts are required. Provider acceptance is not proof of payment; a customer must approve the prompt and MealFlow must retrieve a final successful status.
+- The invoice screen remains a printable operational receipt, not a tax-certified e-invoice.
+
 The first version records cash, bank transfer, MTN Mobile Money and Airtel Money payments as pending/paid manual records. The invoice screen is a printable record of the payment row, not a tax-certified e-invoice. It does not verify mobile-money transactions automatically. Add provider APIs and signed webhook verification before marking online payments paid automatically.
 
 ## Phase 2 notes
