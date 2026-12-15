@@ -41,7 +41,9 @@ const csrfSafe = new Set(['GET','HEAD','OPTIONS']);
 app.use((req,res,next) => {
   if (csrfSafe.has(req.method) || req.path === '/api/health') return next();
   const token = req.get('x-csrf-token');
-  if (!req.session.csrfToken || !token || !crypto.timingSafeEqual(Buffer.from(req.session.csrfToken), Buffer.from(token))) {
+  const expected = Buffer.from(req.session.csrfToken || '');
+  const supplied = Buffer.from(token || '');
+  if (!expected.length || expected.length !== supplied.length || !crypto.timingSafeEqual(expected, supplied)) {
     return res.status(403).json({ message: 'Invalid or missing CSRF token. Refresh and try again.' });
   }
   next();
@@ -194,7 +196,13 @@ app.patch('/api/payments/:id/mark-paid', allowRoles('owner','manager'), asyncRou
     const [payments] = await conn.execute("SELECT id,subscription_id FROM payments WHERE id=? AND restaurant_id=? AND status='pending' FOR UPDATE",[req.params.id,rid(req)]);
     if (!payments.length) { await conn.rollback(); return res.status(404).json({ message:'Pending payment not found.' }); }
     await conn.execute("UPDATE payments SET status='paid',paid_at=NOW() WHERE id=?",[req.params.id]);
-    await conn.execute("UPDATE subscriptions SET status='active' WHERE id=? AND restaurant_id=? AND status='pending'",[payments[0].subscription_id,rid(req)]);
+    const [[totals]] = await conn.execute(
+      "SELECT COALESCE(SUM(pay.amount),0) AS paid_total, plan.price AS plan_price FROM payments pay JOIN subscriptions sub ON sub.id=pay.subscription_id JOIN meal_plans plan ON plan.id=sub.plan_id WHERE pay.subscription_id=? AND pay.status='paid' GROUP BY plan.price",
+      [payments[0].subscription_id]
+    );
+    if (totals && Number(totals.paid_total) >= Number(totals.plan_price)) {
+      await conn.execute("UPDATE subscriptions SET status='active' WHERE id=? AND restaurant_id=? AND status='pending'",[payments[0].subscription_id,rid(req)]);
+    }
     await conn.commit();
     await audit(req,'payment.marked_paid','payment',Number(req.params.id));
     res.json({ message:'Payment marked paid and pending subscription activated.' });
