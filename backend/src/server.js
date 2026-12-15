@@ -200,12 +200,14 @@ app.patch('/api/payments/:id/mark-paid', allowRoles('owner','manager'), asyncRou
       "SELECT COALESCE(SUM(pay.amount),0) AS paid_total, plan.price AS plan_price FROM payments pay JOIN subscriptions sub ON sub.id=pay.subscription_id JOIN meal_plans plan ON plan.id=sub.plan_id WHERE pay.subscription_id=? AND pay.status='paid' GROUP BY plan.price",
       [payments[0].subscription_id]
     );
+    let subscriptionActivated = false;
     if (totals && Number(totals.paid_total) >= Number(totals.plan_price)) {
-      await conn.execute("UPDATE subscriptions SET status='active' WHERE id=? AND restaurant_id=? AND status='pending'",[payments[0].subscription_id,rid(req)]);
+      const [activation] = await conn.execute("UPDATE subscriptions SET status='active' WHERE id=? AND restaurant_id=? AND status='pending'",[payments[0].subscription_id,rid(req)]);
+      subscriptionActivated = activation.affectedRows > 0;
     }
     await conn.commit();
     await audit(req,'payment.marked_paid','payment',Number(req.params.id));
-    res.json({ message:'Payment marked paid and pending subscription activated.' });
+    res.json({ message: subscriptionActivated ? 'Payment marked paid. The subscription is now active.' : 'Payment marked paid. The subscription remains pending until its full plan price is received.' });
   } catch(e) { await conn.rollback(); throw e; } finally { conn.release(); }
 }));
 
