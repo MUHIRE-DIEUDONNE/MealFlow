@@ -100,9 +100,14 @@ CREATE TABLE IF NOT EXISTS payments (
   method ENUM('cash','bank_transfer','mtn_momo','airtel_money') NOT NULL,
   status ENUM('pending','paid','failed','refunded') NOT NULL DEFAULT 'pending',
   reference VARCHAR(120) NULL,
+  provider_reference VARCHAR(120) NULL,
+  payer_phone VARCHAR(40) NULL,
+  provider_status VARCHAR(40) NULL,
+  provider_response JSON NULL,
   paid_at DATETIME NULL,
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   INDEX idx_payments_restaurant_status (restaurant_id,status),
+  UNIQUE KEY uq_payment_provider_reference (method,provider_reference),
   CONSTRAINT fk_payments_restaurant FOREIGN KEY (restaurant_id) REFERENCES restaurants(id) ON DELETE CASCADE,
   CONSTRAINT fk_payments_subscription FOREIGN KEY (subscription_id) REFERENCES subscriptions(id)
 ) ENGINE=InnoDB;
