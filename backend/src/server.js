@@ -305,7 +305,7 @@ app.get('/api/reports/summary', allowRoles('owner','manager'), asyncRoute(async 
   res.json({summary,monthly,methods});
 }));
 app.post('/api/subscriptions/:id/renew', allowRoles('owner','manager'), asyncRoute(async (req,res) => {
-  const d=z.object({startsOn:z.string().regex(/^\\d{4}-\\d{2}-\\d{2}$/)}).parse(req.body);
+  const d=z.object({startsOn:z.string().regex(/^\d{4}-\d{2}-\d{2}$/)}).parse(req.body);
   const [rows]=await pool.execute(
     "SELECT s.customer_id,s.plan_id,p.duration_days FROM subscriptions s JOIN meal_plans p ON p.id=s.plan_id WHERE s.id=? AND s.restaurant_id=?",
     [req.params.id,rid(req)]
