@@ -117,9 +117,8 @@ export async function getMobileMoneyStatus(provider, reference) {
   }
   if (provider === 'airtel_money') {
     const data = await airtelStatus(reference);
-    const status = data?.data?.transaction?.status || data?.status?.message || data?.status?.code || 'PENDING';
-    const normalized = String(status).toUpperCase();
-    return { status: normalized.includes('SUCCESS') ? 'SUCCESSFUL' : normalized.includes('FAIL') ? 'FAILED' : 'PENDING', raw: data };
+    const status = String(data?.data?.transaction?.status || 'PENDING').toUpperCase();
+    return { status: ['SUCCESS','SUCCESSFUL'].includes(status) ? 'SUCCESSFUL' : ['FAIL','FAILED','FAILURE'].includes(status) ? 'FAILED' : 'PENDING', raw: data };
   }
   throw new Error('Unsupported mobile-money provider.');
 }
