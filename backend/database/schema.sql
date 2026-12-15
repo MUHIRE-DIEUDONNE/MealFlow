@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS users (
   role ENUM('owner','manager','staff') NOT NULL DEFAULT 'staff',
   active BOOLEAN NOT NULL DEFAULT TRUE,
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  UNIQUE KEY uq_user_restaurant_email (restaurant_id,email),
+  UNIQUE KEY uq_user_email (email),
   CONSTRAINT fk_users_restaurant FOREIGN KEY (restaurant_id) REFERENCES restaurants(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
