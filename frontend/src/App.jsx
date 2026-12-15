@@ -16,13 +16,17 @@ export default function App() {
   const [planForm,setPlanForm]=useState({name:'Monthly Lunch',durationDays:30,price:75000,mealsPerDay:1});
   const [menuForm,setMenuForm]=useState({menuDate:today,mealType:'lunch',title:'',description:''});
   const [subForm,setSubForm]=useState({customerId:'',planId:'',startsOn:today});
-  const [paymentForm,setPaymentForm]=useState({subscriptionId:'',amount:'',method:'cash'});\n  const [staffForm,setStaffForm]=useState({fullName:'',email:'',password:'',role:'staff'});
+  const [paymentForm,setPaymentForm]=useState({subscriptionId:'',amount:'',method:'cash'});
+  const [staffForm,setStaffForm]=useState({fullName:'',email:'',password:'',role:'staff'});
 
   const headers=useMemo(()=>csrf?{'X-CSRF-Token':csrf}:{},[csrf]);
   async function getCsrf(){const r=await api.get('/auth/csrf');setCsrf(r.data.csrfToken);return r.data.csrfToken;}
   async function refresh(activeUser=user){
     const [d,c,p,s,m,py]=await Promise.all([api.get('/dashboard'),api.get('/customers'),api.get('/plans'),api.get('/subscriptions'),api.get('/menus'),api.get('/payments')]);
-    setMetrics(d.data.metrics);setCustomers(c.data);setPlans(p.data);setSubs(s.data);setMenus(m.data);setPayments(py.data);\n    const [a,rep]=await Promise.all([api.get('/alerts'),(activeUser?.role==='owner'||activeUser?.role==='manager')?api.get('/reports/summary'):Promise.resolve({data:{summary:{},monthly:[],methods:[]}})]);\n    setAlerts(a.data);setReports(rep.data);\n    if(activeUser?.role==='owner'||activeUser?.role==='manager'){const team=await api.get('/staff');setStaff(team.data);}
+    setMetrics(d.data.metrics);setCustomers(c.data);setPlans(p.data);setSubs(s.data);setMenus(m.data);setPayments(py.data);
+    const [a,rep]=await Promise.all([api.get('/alerts'),(activeUser?.role==='owner'||activeUser?.role==='manager')?api.get('/reports/summary'):Promise.resolve({data:{summary:{},monthly:[],methods:[]}})]);
+    setAlerts(a.data);setReports(rep.data);
+    if(activeUser?.role==='owner'||activeUser?.role==='manager'){const team=await api.get('/staff');setStaff(team.data);}
   }
   useEffect(()=>{(async()=>{try{await getCsrf();const r=await api.get('/auth/me');if(r.data.user){setUser(r.data.user);await refresh(r.data.user);}}catch(e){console.error(e);}finally{setLoading(false);}})();},[]);
   async function authenticate(e){e.preventDefault();setAuthError('');try{const r=await api.post('/auth/'+(authMode==='login'?'login':'register'),form,{headers});setUser(r.data.user);setCsrf(r.data.csrfToken);await refresh(r.data.user);}catch(e){setAuthError(e.response?.data?.message||'Could not connect to MealFlow API. Check that the backend is running.');}}
