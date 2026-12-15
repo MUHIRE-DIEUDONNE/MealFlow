@@ -209,6 +209,117 @@ app.patch('/api/payments/:id/mark-paid', allowRoles('owner','manager'), asyncRou
   } catch(e) { await conn.rollback(); throw e; } finally { conn.release(); }
 }));
 
+
+// Phase 2: staff, customer history, operational alerts, invoices and reporting.
+app.get('/api/staff', allowRoles('owner','manager'), asyncRoute(async (req,res) => {
+  const [rows] = await pool.execute(
+    "SELECT id,full_name,email,role,active,created_at FROM users WHERE restaurant_id=? ORDER BY created_at DESC",
+    [rid(req)]
+  );
+  res.json(rows);
+}));
+app.post('/api/staff', allowRoles('owner'), asyncRoute(async (req,res) => {
+  const d = z.object({
+    fullName:z.string().trim().min(2).max(140),
+    email:z.string().trim().email().max(190).transform(v=>v.toLowerCase()),
+    password:z.string().min(10).max(72),
+    role:z.enum(['manager','staff'])
+  }).parse(req.body);
+  const hash = await bcrypt.hash(d.password,12);
+  const [r] = await pool.execute(
+    "INSERT INTO users (restaurant_id,full_name,email,password_hash,role) VALUES (?,?,?,?,?)",
+    [rid(req),d.fullName,d.email,hash,d.role]
+  );
+  await audit(req,'staff.created','user',r.insertId);
+  res.status(201).json({id:r.insertId,fullName:d.fullName,email:d.email,role:d.role});
+}));
+app.patch('/api/staff/:id', allowRoles('owner'), asyncRoute(async (req,res) => {
+  const d = z.object({role:z.enum(['manager','staff']).optional(),active:z.boolean().optional()})
+    .refine(v=>Object.keys(v).length>0).parse(req.body);
+  const [target] = await pool.execute(
+    "SELECT id,role FROM users WHERE id=? AND restaurant_id=?",
+    [req.params.id,rid(req)]
+  );
+  if (!target.length || target[0].role==='owner') return res.status(404).json({message:'Staff account not found.'});
+  if (d.role) await pool.execute("UPDATE users SET role=? WHERE id=? AND restaurant_id=?",[d.role,req.params.id,rid(req)]);
+  if (d.active !== undefined) await pool.execute("UPDATE users SET active=? WHERE id=? AND restaurant_id=?",[d.active,req.params.id,rid(req)]);
+  await audit(req,'staff.updated','user',Number(req.params.id));
+  res.json({message:'Staff account updated.'});
+}));
+app.get('/api/customers/:id/history', asyncRoute(async (req,res) => {
+  const [customers] = await pool.execute(
+    "SELECT id,full_name,email,phone,created_at FROM customers WHERE id=? AND restaurant_id=?",
+    [req.params.id,rid(req)]
+  );
+  if (!customers.length) return res.status(404).json({message:'Customer not found.'});
+  const [subscriptions] = await pool.execute(
+    "SELECT s.id,s.starts_on,s.ends_on,s.status,p.name AS plan_name,p.price FROM subscriptions s JOIN meal_plans p ON p.id=s.plan_id WHERE s.customer_id=? AND s.restaurant_id=? ORDER BY s.created_at DESC",
+    [req.params.id,rid(req)]
+  );
+  const [payments] = await pool.execute(
+    "SELECT p.id,p.amount,p.currency,p.method,p.status,p.reference,p.paid_at,p.created_at FROM payments p JOIN subscriptions s ON s.id=p.subscription_id WHERE s.customer_id=? AND p.restaurant_id=? ORDER BY p.created_at DESC",
+    [req.params.id,rid(req)]
+  );
+  const [checkins] = await pool.execute(
+    "SELECT meal_date,meal_type,created_at FROM meal_checkins WHERE customer_id=? AND restaurant_id=? ORDER BY meal_date DESC LIMIT 100",
+    [req.params.id,rid(req)]
+  );
+  res.json({customer:customers[0],subscriptions,payments,checkins});
+}));
+app.get('/api/alerts', asyncRoute(async (req,res) => {
+  const [expiring] = await pool.execute(
+    "SELECT s.id,s.ends_on,c.full_name AS customer_name,p.name AS plan_name,DATEDIFF(s.ends_on,CURDATE()) AS days_left FROM subscriptions s JOIN customers c ON c.id=s.customer_id JOIN meal_plans p ON p.id=s.plan_id WHERE s.restaurant_id=? AND s.status='active' AND s.ends_on BETWEEN CURDATE() AND DATE_ADD(CURDATE(),INTERVAL 7 DAY) ORDER BY s.ends_on",
+    [rid(req)]
+  );
+  const [overdue] = await pool.execute(
+    "SELECT p.id,p.amount,p.created_at,c.full_name AS customer_name FROM payments p JOIN subscriptions s ON s.id=p.subscription_id JOIN customers c ON c.id=s.customer_id WHERE p.restaurant_id=? AND p.status='pending' AND p.created_at < DATE_SUB(NOW(),INTERVAL 24 HOUR) ORDER BY p.created_at",
+    [rid(req)]
+  );
+  const [expired] = await pool.execute(
+    "SELECT s.id,c.full_name AS customer_name,p.name AS plan_name,s.ends_on FROM subscriptions s JOIN customers c ON c.id=s.customer_id JOIN meal_plans p ON p.id=s.plan_id WHERE s.restaurant_id=? AND s.status='active' AND s.ends_on<CURDATE() ORDER BY s.ends_on DESC LIMIT 100",
+    [rid(req)]
+  );
+  res.json({expiring,overduePayments:overdue,expired});
+}));
+app.get('/api/invoices/:paymentId', asyncRoute(async (req,res) => {
+  const [rows] = await pool.execute(
+    "SELECT pay.id AS payment_id,pay.amount,pay.currency,pay.method,pay.status,pay.reference,pay.paid_at,pay.created_at,r.name AS restaurant_name,r.email AS restaurant_email,r.phone AS restaurant_phone,c.full_name AS customer_name,c.email AS customer_email,s.id AS subscription_id,s.starts_on,s.ends_on,plan.name AS plan_name FROM payments pay JOIN restaurants r ON r.id=pay.restaurant_id JOIN subscriptions s ON s.id=pay.subscription_id JOIN customers c ON c.id=s.customer_id JOIN meal_plans plan ON plan.id=s.plan_id WHERE pay.id=? AND pay.restaurant_id=?",
+    [req.params.paymentId,rid(req)]
+  );
+  if (!rows.length) return res.status(404).json({message:'Invoice record not found.'});
+  res.json(rows[0]);
+}));
+app.get('/api/reports/summary', allowRoles('owner','manager'), asyncRoute(async (req,res) => {
+  const [monthly] = await pool.execute(
+    "SELECT DATE_FORMAT(paid_at,'%Y-%m') AS month,COALESCE(SUM(amount),0) AS revenue,COUNT(*) AS payments FROM payments WHERE restaurant_id=? AND status='paid' AND paid_at>=DATE_SUB(CURDATE(),INTERVAL 6 MONTH) GROUP BY DATE_FORMAT(paid_at,'%Y-%m') ORDER BY month",
+    [rid(req)]
+  );
+  const [methods] = await pool.execute(
+    "SELECT method,COALESCE(SUM(amount),0) AS total,COUNT(*) AS count FROM payments WHERE restaurant_id=? AND status='paid' AND paid_at>=DATE_SUB(CURDATE(),INTERVAL 30 DAY) GROUP BY method",
+    [rid(req)]
+  );
+  const [[summary]] = await pool.execute(
+    "SELECT (SELECT COUNT(*) FROM customers WHERE restaurant_id=?) AS customers,(SELECT COUNT(*) FROM subscriptions WHERE restaurant_id=? AND status='active' AND ends_on>=CURDATE()) AS active_subscriptions,(SELECT COUNT(*) FROM meal_checkins WHERE restaurant_id=? AND meal_date>=DATE_SUB(CURDATE(),INTERVAL 30 DAY)) AS meals_last_30_days,(SELECT COALESCE(SUM(amount),0) FROM payments WHERE restaurant_id=? AND status='paid' AND paid_at>=DATE_SUB(CURDATE(),INTERVAL 30 DAY)) AS revenue_last_30_days",
+    [rid(req),rid(req),rid(req),rid(req)]
+  );
+  res.json({summary,monthly,methods});
+}));
+app.post('/api/subscriptions/:id/renew', allowRoles('owner','manager'), asyncRoute(async (req,res) => {
+  const d=z.object({startsOn:z.string().regex(/^\\d{4}-\\d{2}-\\d{2}$/)}).parse(req.body);
+  const [rows]=await pool.execute(
+    "SELECT s.customer_id,s.plan_id,p.duration_days FROM subscriptions s JOIN meal_plans p ON p.id=s.plan_id WHERE s.id=? AND s.restaurant_id=?",
+    [req.params.id,rid(req)]
+  );
+  if(!rows.length) return res.status(404).json({message:'Subscription not found.'});
+  const old=rows[0];
+  const [created]=await pool.execute(
+    "INSERT INTO subscriptions (restaurant_id,customer_id,plan_id,starts_on,ends_on,status) VALUES (?,?,?,?,DATE_ADD(?,INTERVAL ? DAY),'pending')",
+    [rid(req),old.customer_id,old.plan_id,d.startsOn,d.startsOn,old.duration_days]
+  );
+  await audit(req,'subscription.renewal_created','subscription',created.insertId);
+  res.status(201).json({id:created.insertId,message:'Renewal created as pending. Record and verify payment.'});
+}));
+
 app.use((err,req,res,next) => {
   if (err instanceof z.ZodError) return res.status(400).json({ message:'Please check the submitted information.', errors:err.issues.map(i=>({ path:i.path.join('.'), message:i.message })) });
   if (err.code === 'ER_DUP_ENTRY') return res.status(409).json({ message:'This record already exists.' });
