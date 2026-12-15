@@ -1,0 +1,210 @@
+import 'dotenv/config';
+import express from 'express';
+import session from 'express-session';
+import MySQLStoreFactory from 'express-mysql-session';
+import cors from 'cors';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
+import bcrypt from 'bcryptjs';
+import crypto from 'node:crypto';
+import { z } from 'zod';
+import { pool } from './db.js';
+
+const app = express();
+const PORT = Number(process.env.PORT || 5000);
+const origin = process.env.CLIENT_ORIGIN || 'http://localhost:5173';
+if (!process.env.SESSION_SECRET || process.env.SESSION_SECRET.length < 32) {
+  throw new Error('SESSION_SECRET must be set to a random value of at least 32 characters.');
+}
+const MySQLStore = MySQLStoreFactory(session);
+const sessionStore = new MySQLStore({
+  host: process.env.DB_HOST || 'localhost', port: Number(process.env.DB_PORT || 3306),
+  user: process.env.DB_USER || 'root', password: process.env.DB_PASSWORD || '',
+  database: process.env.DB_NAME || 'mealflow', createDatabaseTable: true,
+  schema: { tableName: process.env.SESSION_TABLE || 'sessions' }
+});
+
+app.disable('x-powered-by');
+app.use(helmet());
+app.use(cors({ origin, credentials: true, methods: ['GET','POST','PATCH','DELETE'], allowedHeaders: ['Content-Type','X-CSRF-Token'] }));
+app.use(express.json({ limit: '20kb' }));
+app.use(session({
+  name: 'mealflow.sid', secret: process.env.SESSION_SECRET, store: sessionStore,
+  resave: false, saveUninitialized: false,
+  cookie: { httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: 'lax', maxAge: 1000 * 60 * 60 * 8 }
+}));
+app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 12, standardHeaders: true, legacyHeaders: false }));
+app.use('/api', rateLimit({ windowMs: 15 * 60 * 1000, limit: 300, standardHeaders: true, legacyHeaders: false }));
+
+const asyncRoute = fn => (req,res,next) => Promise.resolve(fn(req,res,next)).catch(next);
+const csrfSafe = new Set(['GET','HEAD','OPTIONS']);
+app.use((req,res,next) => {
+  if (csrfSafe.has(req.method) || req.path === '/api/health') return next();
+  const token = req.get('x-csrf-token');
+  if (!req.session.csrfToken || !token || !crypto.timingSafeEqual(Buffer.from(req.session.csrfToken), Buffer.from(token))) {
+    return res.status(403).json({ message: 'Invalid or missing CSRF token. Refresh and try again.' });
+  }
+  next();
+});
+const requireAuth = (req,res,next) => req.session.user ? next() : res.status(401).json({ message: 'Please sign in.' });
+const allowRoles = (...roles) => (req,res,next) => roles.includes(req.session.user?.role) ? next() : res.status(403).json({ message: 'You do not have permission.' });
+const rid = req => req.session.user.restaurantId;
+const userId = req => req.session.user.id;
+const audit = async (req, action, type, id=null) => pool.execute(
+  'INSERT INTO audit_logs (restaurant_id,user_id,action,entity_type,entity_id) VALUES (?,?,?,?,?)',
+  [rid(req), userId(req), action, type, id]
+);
+
+app.get('/api/health', (req,res) => res.json({ status: 'ok', service: 'MealFlow API' }));
+app.get('/api/auth/csrf', (req,res) => {
+  req.session.csrfToken ||= crypto.randomBytes(32).toString('hex');
+  res.json({ csrfToken: req.session.csrfToken });
+});
+
+app.post('/api/auth/register', asyncRoute(async (req,res) => {
+  const data = z.object({
+    restaurantName: z.string().trim().min(2).max(140),
+    fullName: z.string().trim().min(2).max(140),
+    email: z.string().trim().email().max(190).transform(v=>v.toLowerCase()),
+    password: z.string().min(10).max(72)
+  }).parse(req.body);
+  const [existing] = await pool.execute('SELECT id FROM restaurants WHERE email=?', [data.email]);
+  if (existing.length) return res.status(409).json({ message: 'An account with this email already exists.' });
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [restaurant] = await conn.execute('INSERT INTO restaurants (name,email) VALUES (?,?)', [data.restaurantName,data.email]);
+    const hash = await bcrypt.hash(data.password, 12);
+    const [user] = await conn.execute('INSERT INTO users (restaurant_id,full_name,email,password_hash,role) VALUES (?,?,?,?,?)', [restaurant.insertId,data.fullName,data.email,hash,'owner']);
+    await conn.commit();
+    await new Promise((resolve,reject)=>req.session.regenerate(err=>err?reject(err):resolve()));
+    req.session.user = { id:user.insertId, restaurantId:restaurant.insertId, name:data.fullName, email:data.email, role:'owner', restaurantName:data.restaurantName };
+    req.session.csrfToken = crypto.randomBytes(32).toString('hex');
+    res.status(201).json({ user:req.session.user, csrfToken:req.session.csrfToken });
+  } catch (e) { await conn.rollback(); throw e; } finally { conn.release(); }
+}));
+
+app.post('/api/auth/login', asyncRoute(async (req,res) => {
+  const data = z.object({ email:z.string().email().transform(v=>v.toLowerCase()), password:z.string().min(1).max(72) }).parse(req.body);
+  const [rows] = await pool.execute(
+    'SELECT u.id,u.restaurant_id,u.full_name,u.email,u.password_hash,u.role,r.name AS restaurant_name FROM users u JOIN restaurants r ON r.id=u.restaurant_id WHERE u.email=? AND u.active=1 LIMIT 1',
+    [data.email]
+  );
+  if (!rows.length || !(await bcrypt.compare(data.password, rows[0].password_hash))) return res.status(401).json({ message:'Email or password is incorrect.' });
+  const u = rows[0];
+  await new Promise((resolve,reject)=>req.session.regenerate(err=>err?reject(err):resolve()));
+  req.session.user = { id:u.id, restaurantId:u.restaurant_id, name:u.full_name, email:u.email, role:u.role, restaurantName:u.restaurant_name };
+  req.session.csrfToken = crypto.randomBytes(32).toString('hex');
+  res.json({ user:req.session.user, csrfToken:req.session.csrfToken });
+}));
+app.post('/api/auth/logout', requireAuth, (req,res) => req.session.destroy(err => {
+  if (err) return res.status(500).json({ message:'Could not sign out.' });
+  res.clearCookie('mealflow.sid', { httpOnly:true, sameSite:'lax', secure:process.env.NODE_ENV==='production' });
+  res.json({ message:'Signed out.' });
+}));
+app.get('/api/auth/me', (req,res) => res.json({ user:req.session.user || null }));
+
+app.use('/api', requireAuth);
+app.get('/api/dashboard', asyncRoute(async (req,res) => {
+  const r = rid(req);
+  const [[customers]] = await pool.execute('SELECT COUNT(*) AS total FROM customers WHERE restaurant_id=?',[r]);
+  const [[subs]] = await pool.execute("SELECT COUNT(*) AS total FROM subscriptions WHERE restaurant_id=? AND status='active' AND ends_on>=CURDATE()",[r]);
+  const [[meals]] = await pool.execute('SELECT COUNT(*) AS total FROM meal_checkins WHERE restaurant_id=? AND meal_date=CURDATE()',[r]);
+  const [[revenue]] = await pool.execute("SELECT COALESCE(SUM(amount),0) AS total FROM payments WHERE restaurant_id=? AND status='paid' AND MONTH(paid_at)=MONTH(CURDATE()) AND YEAR(paid_at)=YEAR(CURDATE())",[r]);
+  const [recent] = await pool.execute('SELECT c.full_name,s.status,s.ends_on,p.name AS plan_name FROM subscriptions s JOIN customers c ON c.id=s.customer_id JOIN meal_plans p ON p.id=s.plan_id WHERE s.restaurant_id=? ORDER BY s.created_at DESC LIMIT 6',[r]);
+  res.json({ metrics:{ customers:customers.total, activeSubscriptions:subs.total, mealsServed:meals.total, monthlyRevenue:revenue.total }, recent });
+}));
+app.get('/api/customers', asyncRoute(async (req,res) => {
+  const q = String(req.query.q || '').slice(0,80);
+  const [rows] = await pool.execute('SELECT id,full_name,email,phone,created_at FROM customers WHERE restaurant_id=? AND full_name LIKE ? ORDER BY created_at DESC LIMIT 100',[rid(req),`%${q}%`]);
+  res.json(rows);
+}));
+app.post('/api/customers', allowRoles('owner','manager','staff'), asyncRoute(async (req,res) => {
+  const d = z.object({ fullName:z.string().trim().min(2).max(140), email:z.union([z.string().email().max(190),z.literal('')]).optional(), phone:z.string().max(40).optional(), notes:z.string().max(1000).optional() }).parse(req.body);
+  const [r] = await pool.execute('INSERT INTO customers (restaurant_id,full_name,email,phone,notes) VALUES (?,?,?,?,?)',[rid(req),d.fullName,d.email || null,d.phone || null,d.notes || null]);
+  await audit(req,'customer.created','customer',r.insertId);
+  res.status(201).json({ id:r.insertId, ...d });
+}));
+app.get('/api/plans', asyncRoute(async (req,res) => {
+  const [rows] = await pool.execute('SELECT * FROM meal_plans WHERE restaurant_id=? ORDER BY created_at DESC',[rid(req)]);
+  res.json(rows);
+}));
+app.post('/api/plans', allowRoles('owner','manager'), asyncRoute(async (req,res) => {
+  const d = z.object({ name:z.string().trim().min(2).max(120), description:z.string().max(500).optional(), durationDays:z.number().int().min(1).max(366), price:z.number().positive().max(100000000), mealsPerDay:z.number().int().min(1).max(3).default(1) }).parse(req.body);
+  const [r] = await pool.execute('INSERT INTO meal_plans (restaurant_id,name,description,duration_days,price,meals_per_day) VALUES (?,?,?,?,?,?)',[rid(req),d.name,d.description || null,d.durationDays,d.price,d.mealsPerDay]);
+  await audit(req,'plan.created','meal_plan',r.insertId);
+  res.status(201).json({ id:r.insertId,...d });
+}));
+app.get('/api/subscriptions', asyncRoute(async (req,res) => {
+  const [rows] = await pool.execute('SELECT s.*,c.full_name AS customer_name,p.name AS plan_name,p.price FROM subscriptions s JOIN customers c ON c.id=s.customer_id JOIN meal_plans p ON p.id=s.plan_id WHERE s.restaurant_id=? ORDER BY s.created_at DESC LIMIT 200',[rid(req)]);
+  res.json(rows);
+}));
+app.post('/api/subscriptions', allowRoles('owner','manager'), asyncRoute(async (req,res) => {
+  const d = z.object({ customerId:z.number().int().positive(), planId:z.number().int().positive(), startsOn:z.string().regex(/^\d{4}-\d{2}-\d{2}$/) }).parse(req.body);
+  const [plans] = await pool.execute('SELECT duration_days FROM meal_plans WHERE id=? AND restaurant_id=? AND active=1',[d.planId,rid(req)]);
+  const [customers] = await pool.execute('SELECT id FROM customers WHERE id=? AND restaurant_id=?',[d.customerId,rid(req)]);
+  if (!plans.length || !customers.length) return res.status(400).json({ message:'Choose a valid customer and active plan.' });
+  const [r] = await pool.execute("INSERT INTO subscriptions (restaurant_id,customer_id,plan_id,starts_on,ends_on,status) VALUES (?,?,?,?,DATE_ADD(?, INTERVAL ? DAY),'pending')",[rid(req),d.customerId,d.planId,d.startsOn,d.startsOn,plans[0].duration_days]);
+  await audit(req,'subscription.created','subscription',r.insertId);
+  res.status(201).json({ id:r.insertId,message:'Subscription created as pending. Record and verify payment before activation.' });
+}));
+app.patch('/api/subscriptions/:id/status', allowRoles('owner','manager'), asyncRoute(async (req,res) => {
+  const status = z.enum(['active','cancelled','expired']).parse(req.body.status);
+  const [r] = await pool.execute('UPDATE subscriptions SET status=? WHERE id=? AND restaurant_id=?',[status,req.params.id,rid(req)]);
+  if (!r.affectedRows) return res.status(404).json({ message:'Subscription not found.' });
+  await audit(req,'subscription.status_changed','subscription',Number(req.params.id));
+  res.json({ message:'Subscription status updated.' });
+}));
+app.get('/api/menus', asyncRoute(async (req,res) => {
+  const [rows] = await pool.execute('SELECT * FROM daily_menus WHERE restaurant_id=? AND menu_date>=CURDATE() ORDER BY menu_date,meal_type LIMIT 60',[rid(req)]);
+  res.json(rows);
+}));
+app.post('/api/menus', allowRoles('owner','manager','staff'), asyncRoute(async (req,res) => {
+  const d = z.object({ menuDate:z.string().regex(/^\d{4}-\d{2}-\d{2}$/), mealType:z.enum(['breakfast','lunch','dinner']), title:z.string().trim().min(2).max(140), description:z.string().max(500).optional() }).parse(req.body);
+  const [r] = await pool.execute('INSERT INTO daily_menus (restaurant_id,menu_date,meal_type,title,description) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE title=VALUES(title),description=VALUES(description)',[rid(req),d.menuDate,d.mealType,d.title,d.description || null]);
+  await audit(req,'menu.saved','daily_menu',r.insertId || null);
+  res.status(201).json({ message:'Menu saved.' });
+}));
+app.post('/api/checkins', allowRoles('owner','manager','staff'), asyncRoute(async (req,res) => {
+  const d = z.object({ subscriptionId:z.number().int().positive(), mealType:z.enum(['breakfast','lunch','dinner']), mealDate:z.string().regex(/^\d{4}-\d{2}-\d{2}$/) }).parse(req.body);
+  const [subs] = await pool.execute("SELECT customer_id FROM subscriptions WHERE id=? AND restaurant_id=? AND status='active' AND starts_on<=? AND ends_on>=?",[d.subscriptionId,rid(req),d.mealDate,d.mealDate]);
+  if (!subs.length) return res.status(400).json({ message:'This subscription is not active for the selected date.' });
+  try {
+    const [r] = await pool.execute('INSERT INTO meal_checkins (restaurant_id,subscription_id,customer_id,served_by,meal_date,meal_type) VALUES (?,?,?,?,?,?)',[rid(req),d.subscriptionId,subs[0].customer_id,userId(req),d.mealDate,d.mealType]);
+    await audit(req,'meal.checked_in','meal_checkin',r.insertId);
+    res.status(201).json({ message:'Meal check-in recorded.' });
+  } catch (e) { if (e.code==='ER_DUP_ENTRY') return res.status(409).json({ message:'This meal has already been checked in.' }); throw e; }
+}));
+app.get('/api/payments', asyncRoute(async (req,res) => {
+  const [rows] = await pool.execute('SELECT p.*,c.full_name AS customer_name FROM payments p JOIN subscriptions s ON s.id=p.subscription_id JOIN customers c ON c.id=s.customer_id WHERE p.restaurant_id=? ORDER BY p.created_at DESC LIMIT 100',[rid(req)]);
+  res.json(rows);
+}));
+app.post('/api/payments', allowRoles('owner','manager'), asyncRoute(async (req,res) => {
+  const d = z.object({ subscriptionId:z.number().int().positive(), amount:z.number().positive().max(100000000), method:z.enum(['cash','bank_transfer','mtn_momo','airtel_money']), reference:z.string().max(120).optional() }).parse(req.body);
+  const [subs] = await pool.execute('SELECT id FROM subscriptions WHERE id=? AND restaurant_id=?',[d.subscriptionId,rid(req)]);
+  if (!subs.length) return res.status(404).json({ message:'Subscription not found.' });
+  const [r] = await pool.execute("INSERT INTO payments (restaurant_id,subscription_id,amount,method,reference,status) VALUES (?,?,?,?,?,'pending')",[rid(req),d.subscriptionId,d.amount,d.method,d.reference || null]);
+  await audit(req,'payment.recorded_pending','payment',r.insertId);
+  res.status(201).json({ id:r.insertId,message:'Payment recorded as pending. Verify receipt/provider confirmation before marking paid.' });
+}));
+app.patch('/api/payments/:id/mark-paid', allowRoles('owner','manager'), asyncRoute(async (req,res) => {
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [payments] = await conn.execute("SELECT id,subscription_id FROM payments WHERE id=? AND restaurant_id=? AND status='pending' FOR UPDATE",[req.params.id,rid(req)]);
+    if (!payments.length) { await conn.rollback(); return res.status(404).json({ message:'Pending payment not found.' }); }
+    await conn.execute("UPDATE payments SET status='paid',paid_at=NOW() WHERE id=?",[req.params.id]);
+    await conn.execute("UPDATE subscriptions SET status='active' WHERE id=? AND restaurant_id=? AND status='pending'",[payments[0].subscription_id,rid(req)]);
+    await conn.commit();
+    await audit(req,'payment.marked_paid','payment',Number(req.params.id));
+    res.json({ message:'Payment marked paid and pending subscription activated.' });
+  } catch(e) { await conn.rollback(); throw e; } finally { conn.release(); }
+}));
+
+app.use((err,req,res,next) => {
+  if (err instanceof z.ZodError) return res.status(400).json({ message:'Please check the submitted information.', errors:err.issues.map(i=>({ path:i.path.join('.'), message:i.message })) });
+  if (err.code === 'ER_DUP_ENTRY') return res.status(409).json({ message:'This record already exists.' });
+  console.error('API error:', err.message);
+  res.status(500).json({ message:'An unexpected server error occurred.' });
+});
+app.listen(PORT, () => console.log(`MealFlow API listening on http://localhost:${PORT}`));
