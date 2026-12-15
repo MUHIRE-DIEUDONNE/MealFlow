@@ -9,6 +9,7 @@ import bcrypt from 'bcryptjs';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import { pool } from './db.js';
+import { startMobileMoney, getMobileMoneyStatus } from './payments/providers.js';
 
 const app = express();
 const PORT = Number(process.env.PORT || 5000);
@@ -189,12 +190,87 @@ app.post('/api/payments', allowRoles('owner','manager'), asyncRoute(async (req,r
   await audit(req,'payment.recorded_pending','payment',r.insertId);
   res.status(201).json({ id:r.insertId,message:'Payment recorded as pending. Verify receipt/provider confirmation before marking paid.' });
 }));
+
+app.post('/api/payments/mobile-money', allowRoles('owner','manager'), asyncRoute(async (req,res) => {
+  const d = z.object({
+    subscriptionId:z.number().int().positive(),
+    amount:z.number().positive().max(100000000),
+    method:z.enum(['mtn_momo','airtel_money']),
+    phone:z.string().trim().min(9).max(20)
+  }).parse(req.body);
+  const [rows] = await pool.execute(
+    "SELECT s.id,s.status,p.price FROM subscriptions s JOIN meal_plans p ON p.id=s.plan_id WHERE s.id=? AND s.restaurant_id=?",
+    [d.subscriptionId,rid(req)]
+  );
+  if (!rows.length) return res.status(404).json({message:'Subscription not found.'});
+  if (!['pending','active'].includes(rows[0].status)) return res.status(400).json({message:'Only pending or active subscriptions can receive payments.'});
+  const [paidRows] = await pool.execute("SELECT COALESCE(SUM(amount),0) AS paid FROM payments WHERE subscription_id=? AND restaurant_id=? AND status='paid'",[d.subscriptionId,rid(req)]);
+  const remaining = Math.max(0,Number(rows[0].price)-Number(paidRows[0].paid));
+  if (d.amount > remaining || remaining <= 0) return res.status(400).json({message:'Payment amount cannot exceed the remaining subscription balance.'});
+  const reference = `MF-${rid(req)}-${crypto.randomUUID()}`;
+  const [created] = await pool.execute(
+    "INSERT INTO payments (restaurant_id,subscription_id,amount,method,status,reference,payer_phone,provider_status) VALUES (?,?,?,?, 'pending',?,?, 'CREATED')",
+    [rid(req),d.subscriptionId,d.amount,d.method,reference,d.phone]
+  );
+  try {
+    const started = await startMobileMoney(d.method,{amount:d.amount,phone:d.phone,reference});
+    await pool.execute("UPDATE payments SET provider_reference=?,provider_status=? WHERE id=? AND restaurant_id=?",[started.providerReference,started.providerStatus,created.insertId,rid(req)]);
+    await audit(req,'payment.mobile_money_initiated','payment',created.insertId);
+    res.status(202).json({id:created.insertId,reference,providerReference:started.providerReference,status:'pending',message:started.message});
+  } catch (error) {
+    await pool.execute("UPDATE payments SET status='failed',provider_status='INITIATION_FAILED' WHERE id=? AND restaurant_id=?",[created.insertId,rid(req)]);
+    throw error;
+  }
+}));
+app.post('/api/payments/:id/check-status', allowRoles('owner','manager'), asyncRoute(async (req,res) => {
+  const [rows] = await pool.execute(
+    "SELECT id,subscription_id,method,status,provider_reference,amount FROM payments WHERE id=? AND restaurant_id=?",
+    [req.params.id,rid(req)]
+  );
+  if (!rows.length) return res.status(404).json({message:'Payment not found.'});
+  const payment = rows[0];
+  if (!['mtn_momo','airtel_money'].includes(payment.method) || !payment.provider_reference) return res.status(400).json({message:'This payment has no mobile-money provider reference.'});
+  if (payment.status==='paid') return res.json({status:'paid',message:'Payment is already confirmed.'});
+  if (payment.status!=='pending') return res.status(400).json({message:'Only pending payments can be checked.'});
+  const result = await getMobileMoneyStatus(payment.method,payment.provider_reference);
+  const providerStatus = String(result.status || 'PENDING').toUpperCase();
+  if (providerStatus==='SUCCESSFUL' || providerStatus==='SUCCESS') {
+    const conn=await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [locked]=await conn.execute("SELECT id,subscription_id,status FROM payments WHERE id=? AND restaurant_id=? FOR UPDATE",[payment.id,rid(req)]);
+      if (locked.length && locked[0].status==='pending') {
+        await conn.execute("UPDATE payments SET status='paid',paid_at=NOW(),provider_status=?,provider_response=? WHERE id=? AND restaurant_id=?",
+          [providerStatus,JSON.stringify(result.raw),payment.id,rid(req)]);
+        const [[totals]]=await conn.execute(
+          "SELECT COALESCE(SUM(pay.amount),0) AS paid_total,plan.price AS plan_price FROM payments pay JOIN subscriptions sub ON sub.id=pay.subscription_id JOIN meal_plans plan ON plan.id=sub.plan_id WHERE pay.subscription_id=? AND pay.status='paid' GROUP BY plan.price",
+          [payment.subscription_id]);
+        if (totals && Number(totals.paid_total)>=Number(totals.plan_price)) {
+          await conn.execute("UPDATE subscriptions SET status='active' WHERE id=? AND restaurant_id=? AND status='pending'",[payment.subscription_id,rid(req)]);
+        }
+      }
+      await conn.commit();
+    } catch(e) { await conn.rollback(); throw e; } finally { conn.release(); }
+    await audit(req,'payment.provider_confirmed','payment',payment.id);
+    return res.json({status:'paid',providerStatus,message:'Provider confirmed the payment.'});
+  }
+  if (providerStatus==='FAILED' || providerStatus==='REJECTED') {
+    await pool.execute("UPDATE payments SET status='failed',provider_status=?,provider_response=? WHERE id=? AND restaurant_id=? AND status='pending'",
+      [providerStatus,JSON.stringify(result.raw),payment.id,rid(req)]);
+  } else {
+    await pool.execute("UPDATE payments SET provider_status=?,provider_response=? WHERE id=? AND restaurant_id=?",
+      [providerStatus,JSON.stringify(result.raw),payment.id,rid(req)]);
+  }
+  res.json({status:providerStatus.toLowerCase(),providerStatus,message:providerStatus==='PENDING'?'Payment is still waiting for customer approval.':'Provider status updated.'});
+}));
+
 app.patch('/api/payments/:id/mark-paid', allowRoles('owner','manager'), asyncRoute(async (req,res) => {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
-    const [payments] = await conn.execute("SELECT id,subscription_id FROM payments WHERE id=? AND restaurant_id=? AND status='pending' FOR UPDATE",[req.params.id,rid(req)]);
+    const [payments] = await conn.execute("SELECT id,subscription_id,method FROM payments WHERE id=? AND restaurant_id=? AND status='pending' FOR UPDATE",[req.params.id,rid(req)]);
     if (!payments.length) { await conn.rollback(); return res.status(404).json({ message:'Pending payment not found.' }); }
+    if (['mtn_momo','airtel_money'].includes(payments[0].method)) { await conn.rollback(); return res.status(400).json({message:'Mobile-money payments must be confirmed by checking the provider status, not manually.'}); }
     await conn.execute("UPDATE payments SET status='paid',paid_at=NOW() WHERE id=?",[req.params.id]);
     const [[totals]] = await conn.execute(
       "SELECT COALESCE(SUM(pay.amount),0) AS paid_total, plan.price AS plan_price FROM payments pay JOIN subscriptions sub ON sub.id=pay.subscription_id JOIN meal_plans plan ON plan.id=sub.plan_id WHERE pay.subscription_id=? AND pay.status='paid' GROUP BY plan.price",
