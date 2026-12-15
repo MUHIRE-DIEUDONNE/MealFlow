@@ -39,7 +39,7 @@ The API runs at http://localhost:5000. Configure `CLIENT_ORIGIN` to the exact fr
 - Do not use default/example secrets in production. Deploy behind HTTPS, set `NODE_ENV=production`, back up the database, and configure trusted payment-provider webhook signature verification before accepting online payments.
 
 ## Payment integration
-## Mobile-money integrations (sandbox-ready foundation)
+## Mobile-money integrations (provider setup required)
 - MTN MoMo Collections: server-side OAuth token, Request to Pay, unique provider reference and server-to-server status enquiry.
 - Airtel Money Collections: server-side OAuth client-credentials token, collection request and status enquiry.
 - The frontend sends the phone number to MealFlow only; it never receives provider secrets. Mobile-money payments cannot be manually marked paid. MealFlow marks them paid only after a successful provider status enquiry, and activates the subscription only after the total paid amount reaches the plan price.
